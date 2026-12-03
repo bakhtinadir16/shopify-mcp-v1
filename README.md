@@ -273,3 +273,17 @@ Shopify only shows it once. Go to Shopify Admin → Settings → Apps → your a
 ## License
 
 MIT
+
+## PayPal (read-only)
+
+Three read-only tools: `paypal_list_transactions` (payments, fees, refunds; up to 31 days per call),
+`paypal_list_disputes` and `paypal_get_dispute`. Nothing refunds, answers a dispute or moves money.
+
+Setup:
+1. developer.paypal.com → Apps & Credentials → switch to **Live** → Create App (Merchant).
+   In the app's features, turn on **Transaction Search** and **Disputes**.
+2. Railway → this service → **Variables**: add `PAYPAL_CLIENT_ID` and `PAYPAL_CLIENT_SECRET`
+   (optional `PAYPAL_MODE=sandbox` for sandbox keys), then redeploy.
+3. `MCP_SECRET` must be set: the PayPal tools refuse to run on an unlocked server.
+
+Never put the keys in this repo (it is public) or in a chat.

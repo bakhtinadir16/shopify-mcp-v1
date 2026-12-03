@@ -1378,6 +1378,235 @@ async def shopify_delete_theme(params: DeleteThemeInput) -> str:
         return _error(e)
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# PAYPAL (read-only) — transactions and disputes
+# Keys come ONLY from environment variables (Railway → Variables):
+#   PAYPAL_CLIENT_ID, PAYPAL_CLIENT_SECRET, optional PAYPAL_MODE=live|sandbox
+# These tools refuse to run unless the server lock (MCP_SECRET) is on.
+# No tool here refunds, answers a dispute or moves money.
+# ═══════════════════════════════════════════════════════════════════════════
+from datetime import datetime as _dt, timedelta as _td
+
+PAYPAL_CLIENT_ID     = os.environ.get("PAYPAL_CLIENT_ID", "")
+PAYPAL_CLIENT_SECRET = os.environ.get("PAYPAL_CLIENT_SECRET", "")
+PAYPAL_MODE          = os.environ.get("PAYPAL_MODE", "live").strip().lower()
+PAYPAL_BASE = "https://api-m.sandbox.paypal.com" if PAYPAL_MODE == "sandbox" else "https://api-m.paypal.com"
+
+_pp_token: Dict[str, Any] = {"value": "", "expires_at": 0.0}
+_pp_lock = asyncio.Lock()
+
+
+def _paypal_guard() -> Optional[str]:
+    if not os.environ.get("MCP_SECRET", ""):
+        return ("PayPal tools are disabled: the server lock is off. Set MCP_SECRET in Railway "
+                "(and use ?key=... in the connector URL) before PayPal data can be read.")
+    if not PAYPAL_CLIENT_ID or not PAYPAL_CLIENT_SECRET:
+        return "PayPal is not configured: add PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET in Railway → Variables, then redeploy."
+    return None
+
+
+async def _paypal_token(force: bool = False) -> str:
+    async with _pp_lock:
+        if not force and _pp_token["value"] and time.time() < _pp_token["expires_at"] - 300:
+            return _pp_token["value"]
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(
+                f"{PAYPAL_BASE}/v1/oauth2/token",
+                auth=(PAYPAL_CLIENT_ID, PAYPAL_CLIENT_SECRET),
+                data={"grant_type": "client_credentials"},
+                headers={"Accept": "application/json"},
+            )
+            r.raise_for_status()
+            d = r.json()
+        _pp_token["value"] = d["access_token"]
+        _pp_token["expires_at"] = time.time() + int(d.get("expires_in", 3600))
+        logger.info("PayPal token refreshed (%s mode)", PAYPAL_MODE)
+        return _pp_token["value"]
+
+
+async def _paypal_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
+    for attempt in range(2):
+        token = await _paypal_token(force=attempt > 0)
+        async with httpx.AsyncClient(timeout=60) as client:
+            r = await client.get(
+                f"{PAYPAL_BASE}{path}", params=params,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            )
+        if r.status_code == 401 and attempt == 0:
+            continue
+        r.raise_for_status()
+        return r.json()
+
+
+def _paypal_error(e: Exception) -> str:
+    if isinstance(e, httpx.HTTPStatusError):
+        status = e.response.status_code
+        try:
+            detail = e.response.json()
+        except Exception:
+            detail = e.response.text[:500]
+        if e.request.url.path.endswith("/oauth2/token"):
+            return (f"PayPal sign-in failed ({status}): check PAYPAL_CLIENT_ID / PAYPAL_CLIENT_SECRET are LIVE keys "
+                    f"(or set PAYPAL_MODE=sandbox for sandbox keys). Detail: {json.dumps(detail)}")
+        if status == 403:
+            return ("PayPal refused (403 NOT_AUTHORIZED): turn on this feature for the app in "
+                    "developer.paypal.com → Apps & Credentials (Live) → your app → Features "
+                    f"(Transaction Search / Disputes). Detail: {json.dumps(detail)}")
+        return f"PayPal API error {status}: {json.dumps(detail)}"
+    if isinstance(e, httpx.TimeoutException):
+        return "PayPal request timed out — try again."
+    return f"Unexpected error: {type(e).__name__}: {e}"
+
+
+def _amt(a: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not a:
+        return None
+    return f"{a.get('value')} {a.get('currency_code', '')}".strip()
+
+
+class PaypalTransactionsInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    start_date: str = Field(..., description="First day, YYYY-MM-DD (UTC)")
+    end_date:   str = Field(..., description="Last day, YYYY-MM-DD (UTC), included. Max 31 days after start_date.")
+    transaction_status: Optional[str] = Field(default=None, description="Optional: D (denied), P (pending), S (success), V (reversed)")
+    page:       Optional[int] = Field(default=1, ge=1, description="Page number (1 = first)")
+    page_size:  Optional[int] = Field(default=100, ge=1, le=500, description="Transactions per page (max 500)")
+
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def _date(cls, v: str) -> str:
+        _dt.strptime(v, "%Y-%m-%d")
+        return v
+
+
+@mcp.tool(
+    name="paypal_list_transactions",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def paypal_list_transactions(params: PaypalTransactionsInput) -> str:
+    """List real PayPal transactions (payments, fees, refunds, payouts) for a date range of up to 31 days.
+    Returns per transaction: id, date, PayPal event code, status, gross amount, PayPal fee, payer, invoice id.
+    Note: PayPal can take up to a few hours to show the newest transactions."""
+    guard = _paypal_guard()
+    if guard:
+        return guard
+    try:
+        start = _dt.strptime(params.start_date, "%Y-%m-%d")
+        end = _dt.strptime(params.end_date, "%Y-%m-%d") + _td(days=1) - _td(seconds=1)
+        if end < start:
+            return "end_date must be on or after start_date."
+        if (end - start) > _td(days=31):
+            return "Date range too long: PayPal allows at most 31 days per call. Split it into several calls."
+        q: Dict[str, Any] = {
+            "start_date": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end_date": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "fields": "transaction_info,payer_info",
+            "page": params.page,
+            "page_size": params.page_size,
+        }
+        if params.transaction_status:
+            q["transaction_status"] = params.transaction_status
+        data = await _paypal_get("/v1/reporting/transactions", q)
+        rows = []
+        for t in data.get("transaction_details", []) or []:
+            ti = t.get("transaction_info", {}) or {}
+            pi = t.get("payer_info", {}) or {}
+            rows.append({
+                "id": ti.get("transaction_id"),
+                "date": ti.get("transaction_initiation_date"),
+                "event_code": ti.get("transaction_event_code"),
+                "status": ti.get("transaction_status"),
+                "gross": _amt(ti.get("transaction_amount")),
+                "fee": _amt(ti.get("fee_amount")),
+                "invoice_id": ti.get("invoice_id"),
+                "custom_field": ti.get("custom_field"),
+                "payer_name": (pi.get("payer_name") or {}).get("alternate_full_name"),
+                "payer_email": pi.get("email_address"),
+            })
+        return _fmt({
+            "mode": PAYPAL_MODE,
+            "page": data.get("page"),
+            "total_pages": data.get("total_pages"),
+            "total_items": data.get("total_items"),
+            "count": len(rows),
+            "transactions": rows,
+        })
+    except Exception as e:
+        return _paypal_error(e)
+
+
+class PaypalDisputesInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    dispute_state: Optional[str] = Field(default=None, description="Optional filter: REQUIRED_ACTION, REQUIRED_OTHER_PARTY_ACTION, UNDER_PAYPAL_REVIEW, RESOLVED, OPEN_INQUIRIES, APPEALABLE")
+    start_time: Optional[str] = Field(default=None, description="Optional: only disputes created on/after this day, YYYY-MM-DD")
+    page_size: Optional[int] = Field(default=50, ge=1, le=50, description="Disputes per page (max 50)")
+    next_page_token: Optional[str] = Field(default=None, description="Token from a previous call to get the next page")
+
+
+@mcp.tool(
+    name="paypal_list_disputes",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def paypal_list_disputes(params: PaypalDisputesInput) -> str:
+    """List PayPal disputes and claims (open and closed): id, created, reason, status, amount, outcome, seller response deadline."""
+    guard = _paypal_guard()
+    if guard:
+        return guard
+    try:
+        q: Dict[str, Any] = {"page_size": params.page_size}
+        if params.dispute_state:
+            q["dispute_state"] = params.dispute_state
+        if params.start_time:
+            q["start_time"] = _dt.strptime(params.start_time, "%Y-%m-%d").strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        if params.next_page_token:
+            q["next_page_token"] = params.next_page_token
+        data = await _paypal_get("/v1/customer/disputes", q)
+        items = []
+        for d in data.get("items", []) or []:
+            items.append({
+                "dispute_id": d.get("dispute_id"),
+                "created": d.get("create_time"),
+                "updated": d.get("update_time"),
+                "reason": d.get("reason"),
+                "status": d.get("status"),
+                "state": d.get("dispute_state"),
+                "life_cycle_stage": d.get("dispute_life_cycle_stage"),
+                "amount": _amt(d.get("dispute_amount")),
+                "outcome": (d.get("outcome") or {}).get("outcome_code") if isinstance(d.get("outcome"), dict) else d.get("outcome"),
+                "seller_response_due": d.get("seller_response_due_date"),
+            })
+        nxt = None
+        for l in data.get("links", []) or []:
+            if l.get("rel") == "next":
+                href = l.get("href", "")
+                if "next_page_token=" in href:
+                    nxt = href.split("next_page_token=")[1].split("&")[0]
+        return _fmt({"mode": PAYPAL_MODE, "count": len(items), "next_page_token": nxt, "disputes": items})
+    except Exception as e:
+        return _paypal_error(e)
+
+
+class PaypalDisputeInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    dispute_id: str = Field(..., min_length=3, max_length=64, pattern=r"^[A-Za-z0-9\-]+$", description="PayPal dispute ID, e.g. PP-D-12345")
+
+
+@mcp.tool(
+    name="paypal_get_dispute",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def paypal_get_dispute(params: PaypalDisputeInput) -> str:
+    """Get the full details of one PayPal dispute: reason, amount, transactions, buyer messages, evidence, deadlines, outcome."""
+    guard = _paypal_guard()
+    if guard:
+        return guard
+    try:
+        data = await _paypal_get(f"/v1/customer/disputes/{params.dispute_id}")
+        return _fmt(data)
+    except Exception as e:
+        return _paypal_error(e)
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
