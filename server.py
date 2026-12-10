@@ -1607,6 +1607,145 @@ async def paypal_get_dispute(params: PaypalDisputeInput) -> str:
         return _paypal_error(e)
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# PARCELWILL / CWILL (read-only) — live parcel tracking per order
+# Key comes ONLY from Railway → Variables: PARCELWILL_API_KEY
+# Refuses to run unless the server lock (MCP_SECRET) is on.
+# Read-only: no tool here changes anything in ParcelWILL, Shopify or anywhere.
+# Customer name, email, phone and address are left out of the answer on purpose.
+# ═══════════════════════════════════════════════════════════════════════════
+PARCELWILL_API_KEY = os.environ.get("PARCELWILL_API_KEY", "").strip()
+PARCELWILL_BASE = "https://open.parcelwill.com"
+
+
+def _parcelwill_guard() -> Optional[str]:
+    if not os.environ.get("MCP_SECRET", ""):
+        return ("Tracking tool is disabled: the server lock is off. Set MCP_SECRET in Railway "
+                "(and use ?key=... in the connector URL) before tracking data can be read.")
+    if not PARCELWILL_API_KEY:
+        return "ParcelWILL is not configured: add PARCELWILL_API_KEY in Railway → Variables, then redeploy."
+    return None
+
+
+def _order_number_variants(raw: str) -> List[str]:
+    """'1085', '#1085', 'order1085', '#order1085' -> try the store's real format first."""
+    s = raw.strip()
+    digits = _re.sub(r"\D", "", s)
+    out: List[str] = []
+    for v in ([s] if s.startswith("#") else []) + ([f"#order{digits}", f"#{digits}"] if digits else []) + [s]:
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+async def _parcelwill_get_order(client: httpx.AsyncClient, order_ref: str) -> Dict[str, Any]:
+    is_id = order_ref.strip().isdigit() and len(order_ref.strip()) >= 10  # Shopify order IDs are long numbers
+    tries = [("order_id", order_ref.strip())] if is_id else [("order_number", v) for v in _order_number_variants(order_ref)]
+    last_status = None
+    for key, value in tries:
+        for attempt in range(3):
+            r = await client.get(
+                f"{PARCELWILL_BASE}/api/v2/tracking/order",
+                params={key: value},
+                headers={"x-parcelpanel-api-key": PARCELWILL_API_KEY, "Accept": "application/json"},
+            )
+            if r.status_code == 429:
+                await asyncio.sleep(2 ** attempt)
+                continue
+            break
+        last_status = r.status_code
+        if r.status_code == 404:
+            continue
+        if r.status_code == 401:
+            return {"order": order_ref, "error": "ParcelWILL refused the API key (401): check PARCELWILL_API_KEY in Railway."}
+        if r.status_code >= 400:
+            return {"order": order_ref, "error": f"ParcelWILL error {r.status_code}: {r.text[:300]}"}
+        return _parcelwill_shape(order_ref, r.json())
+    return {"order": order_ref, "error": f"Order not found in ParcelWILL (last status {last_status})."}
+
+
+def _parcelwill_shape(order_ref: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    o = (data or {}).get("order", {}) or {}
+    now = _dt.utcnow()
+    shipments = []
+    for s in o.get("shipments", []) or []:
+        cps = [
+            {"time": c.get("checkpoint_time"), "status": c.get("status"), "detail": c.get("detail")}
+            for c in (s.get("checkpoints") or [])
+        ]
+        def _parse(v: Any) -> Optional[_dt]:
+            try:
+                return _dt.fromisoformat(str(v).replace("Z", "+00:00").replace(" ", "T", 1)).replace(tzinfo=None)
+            except Exception:
+                return None
+        parsed = [_parse(c.get("time")) for c in cps]
+        if cps and all(parsed):
+            order = sorted(range(len(cps)), key=lambda i: parsed[i], reverse=True)  # newest first
+            cps = [cps[i] for i in order]
+            parsed = [parsed[i] for i in order]
+        last = cps[0] if cps else None  # if times could not be read, ParcelWILL's own order is kept
+        days_since = round((now - parsed[0]).total_seconds() / 86400, 1) if cps and parsed[0] else None
+        lm = s.get("last_mile") or {}
+        edd = s.get("estimated_delivery_date") or {}
+        shipments.append({
+            "tracking_number": s.get("tracking_number"),
+            "carrier": (s.get("carrier") or {}).get("name"),
+            "status": s.get("status"),
+            "status_label": s.get("status_label"),
+            "substatus_label": s.get("substatus_label"),
+            "last_mile_carrier": lm.get("carrier_name"),
+            "last_mile_tracking_number": lm.get("tracking_number"),
+            "fulfillment_date": s.get("fulfillment_date"),
+            "pickup_date": s.get("pickup_date"),
+            "delivery_date": s.get("delivery_date"),
+            "estimated_delivery": edd.get("display_text") if isinstance(edd, dict) else edd,
+            "transit_time_days": s.get("transit_time"),
+            "last_checkpoint": last,
+            "days_since_last_checkpoint": days_since,
+            "checkpoints": cps,
+        })
+    return {
+        "order": o.get("order_number") or order_ref,
+        "order_id": o.get("order_id"),
+        "customer_tracking_link": o.get("tracking_link"),  # our own tracking page: the ONLY link customers may get
+        "shipments": shipments,
+    }
+
+
+class ParcelwillTrackInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    orders: List[str] = Field(
+        ..., min_length=1, max_length=40,
+        description="Order numbers (e.g. '#order1085', '1085') or Shopify order IDs. Up to 40 per call.",
+    )
+
+
+@mcp.tool(
+    name="parcelwill_track_orders",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def parcelwill_track_orders(params: ParcelwillTrackInput) -> str:
+    """LIVE parcel tracking from ParcelWILL (CWILL) for up to 40 orders in one call.
+    Per shipment: status, every checkpoint (newest first, with time and text), the last checkpoint,
+    days since it, the last-mile carrier and its tracking number (e.g. La Poste), delivery date and estimate.
+    Use this as the ONLY source of truth for where a parcel is. Read-only. Customer contact details are not returned."""
+    guard = _parcelwill_guard()
+    if guard:
+        return guard
+    results: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            for ref in params.orders:
+                try:
+                    results.append(await _parcelwill_get_order(client, ref))
+                except httpx.TimeoutException:
+                    results.append({"order": ref, "error": "ParcelWILL timed out for this order — try again."})
+                await asyncio.sleep(0.6)  # stays under 120 requests/minute
+        return _fmt({"checked_at_utc": _dt.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "count": len(results), "orders": results})
+    except Exception as e:
+        return f"Unexpected error: {type(e).__name__}: {e}"
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
