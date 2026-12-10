@@ -1699,7 +1699,6 @@ def _parcelwill_shape(order_ref: str, data: Dict[str, Any]) -> Dict[str, Any]:
             "pickup_date": s.get("pickup_date"),
             "delivery_date": s.get("delivery_date"),
             "estimated_delivery": edd.get("display_text") if isinstance(edd, dict) else edd,
-            "transit_time_days": s.get("transit_time"),
             "last_checkpoint": last,
             "days_since_last_checkpoint": days_since,
             "checkpoints": cps,
